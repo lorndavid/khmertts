@@ -1,4 +1,6 @@
 import logging
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from telegram import Update, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     ApplicationBuilder,
@@ -9,7 +11,7 @@ from telegram.ext import (
     ContextTypes,
 )
 from tts import generate_khmer_speech
-from config import BOT_TOKEN, ADMIN_ID
+from config import BOT_TOKEN
 from voice_profiles import VOICE_PROFILES, DEFAULT_VOICE, VOICE_KEYBOARD
 from database import init_db, upsert_user, get_user_voice, set_user_voice, log_usage, get_stats
 
@@ -21,6 +23,25 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+# ── Simple health check web server (required for Render Web Service) ──────────
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Khmer TTS Bot is running!")
+
+    def log_message(self, format, *args):
+        pass  # Suppress HTTP logs
+
+
+def run_health_server():
+    port = int(os.environ.get("PORT", 8080))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    print(f"[WEB] ✅ Health server running on port {port}")
+    server.serve_forever()
+
+
+# ── User voice memory ──────────────────────────────────────────────────────────
 def build_voice_keyboard() -> InlineKeyboardMarkup:
     buttons = [
         InlineKeyboardButton(label, callback_data=cb)
@@ -30,7 +51,6 @@ def build_voice_keyboard() -> InlineKeyboardMarkup:
 
 
 def register_user(update: Update):
-    """Save user to DB on every interaction."""
     user = update.effective_user
     upsert_user(
         user_id    = user.id,
@@ -53,7 +73,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "▪️ /start  — Welcome\n"
         "▪️ /voice  — Choose voice 🎭\n"
         "▪️ /help   — How to use\n"
-        "▪️ /stats  — Bot statistics 📊\n"
         "▪️ /about  — About\n"
         "━━━━━━━━━━━━━━━━━━━━\n\n"
         "✍️ Just type Khmer text to begin!",
@@ -64,9 +83,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ── /voice ─────────────────────────────────────────────────────────────────────
 async def voice_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     register_user(update)
-    user_id     = update.effective_user.id
-    current_key = get_user_voice(user_id)
-    current     = VOICE_PROFILES[current_key]["label"]
+    user_id = update.effective_user.id
+    current = VOICE_PROFILES[get_user_voice(user_id)]["label"]
     await update.message.reply_text(
         "🎭 *ជ្រើសរើសសំឡេង / Choose Voice:*\n\n"
         f"🔘 Current: *{current}*\n\n"
@@ -97,17 +115,13 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-# ── /stats (ADMIN ONLY) ───────────────────────────────────────────────────────
+# ── /stats (ADMIN ONLY) ────────────────────────────────────────────────────────
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from config import ADMIN_ID
     user_id = update.effective_user.id
-
-    # ── Only admin can see stats ───────────────────────────────────────────────
     if user_id != ADMIN_ID:
-        await update.message.reply_text(
-            "❌ Sorry, this command is not available."
-        )
+        await update.message.reply_text("❌ Sorry, this command is not available.")
         return
-
     register_user(update)
     s = get_stats()
     top_profile = VOICE_PROFILES.get(s["top_voice"], {}).get("label", s["top_voice"])
@@ -134,8 +148,7 @@ async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "▪️ 100% local — no API needed!\n"
         "▪️ 5 voice types + pitch control\n"
         "▪️ SQLite database for all users\n"
-        "▪️ CI/CD via GitHub Actions\n"
-        "▪️ Hosted on Railway.app\n\n"
+        "▪️ Hosted on Render.com free\n\n"
         "💡 *100% Free* ✅ | ❤️ For Khmer community 🇰🇭",
         parse_mode="Markdown"
     )
@@ -146,17 +159,12 @@ async def voice_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query     = update.callback_query
     user_id   = query.from_user.id
     voice_key = query.data.replace("voice_", "")
-
     await query.answer()
-
     if voice_key not in VOICE_PROFILES:
         await query.edit_message_text("❌ Unknown voice.")
         return
-
-    # Save to database
     set_user_voice(user_id, voice_key)
     profile = VOICE_PROFILES[voice_key]
-
     await query.edit_message_text(
         f"✅ *Voice changed!*\n\n"
         f"🎙️ Now using: *{profile['label']}*\n"
@@ -170,12 +178,9 @@ async def voice_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ── Handle text ────────────────────────────────────────────────────────────────
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     register_user(update)
-
     user_text = update.message.text.strip()
     user_id   = update.effective_user.id
     user_name = update.effective_user.first_name
-
-    # Load voice from database
     voice_key = get_user_voice(user_id)
     profile   = VOICE_PROFILES.get(voice_key, VOICE_PROFILES[DEFAULT_VOICE])
 
@@ -194,17 +199,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Processing message
     proc = await update.message.reply_text(
         f"⏳ *កំពុងបង្កើតសំឡេង...*\n"
         f"🎙️ *{profile['label']}* — _please wait..._",
         parse_mode="Markdown"
     )
 
-    # Generate speech
     audio = generate_khmer_speech(user_text, voice_key)
 
-    # Delete processing message
     try:
         await proc.delete()
     except Exception:
@@ -218,12 +220,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # Send voice — Telegram auto-shows waveform bar
     await update.message.reply_voice(voice=audio)
-
-    # Log usage to database
     log_usage(user_id, voice_key, len(user_text))
-
     logger.info(f"✅ Voice sent to '{user_name}' [{voice_key}]")
 
 
@@ -232,30 +230,32 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error(f"Error: {context.error}", exc_info=True)
 
 
-# ── Register Telegram menu ─────────────────────────────────────────────────────
+# ── Post init ─────────────────────────────────────────────────────────────────
 async def post_init(app):
-    # ── Public commands (visible to all users) ───────────────────────────────
     await app.bot.set_my_commands([
         BotCommand("start", "👋 Welcome"),
         BotCommand("voice", "🎭 Choose voice"),
         BotCommand("help",  "📖 How to use"),
         BotCommand("about", "🤖 About"),
     ])
-    # ── /stats is hidden — only works for ADMIN_ID, not shown in menu ─────────
     print("✅ Bot commands registered.")
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
+import os
+
 def main():
     if not BOT_TOKEN:
         print("❌ BOT_TOKEN missing! Check your .env file.")
         return
 
-    # Initialize database
     init_db()
-
     print("✅ BOT_TOKEN loaded.")
     print("🚀 Starting bot...\n")
+
+    # Start health check server in background thread (needed for Render)
+    thread = threading.Thread(target=run_health_server, daemon=True)
+    thread.start()
 
     app = (
         ApplicationBuilder()
